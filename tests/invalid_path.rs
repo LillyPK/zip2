@@ -204,7 +204,8 @@ pub mod tests {
     fn test_security_still_prevents_directory_traversal() {
         let buf = Vec::new();
         let mut writer = ZipWriter::new(std::io::Cursor::new(buf));
-        let options = SimpleFileOptions::default();
+        let options =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
 
         // Create a ZIP with directory traversal attempts
         writer.start_file("../../../etc/passwd", options).unwrap();
@@ -227,6 +228,75 @@ pub mod tests {
                 enclosed_name.is_none(),
                 "Directory traversal should still be blocked for: {}",
                 file.name().unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn test_path_to_string_normalizes_parent_components() {
+        use zip::unstable::path_to_string;
+
+        let cases = [
+            ("a/b/../c", "a/c"),
+            ("a/b/../../c", "c"),
+            ("foo/./bar", "foo/bar"),
+            ("a/b/c/../../d", "a/d"),
+        ];
+
+        for (input, expected) in cases {
+            let res = path_to_string(input).expect("path_to_string failed");
+            assert_eq!(
+                res.as_ref(),
+                expected,
+                "Input {input:?} did not normalize to {expected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_path_to_string_strips_leading_parent_traversal() {
+        use zip::unstable::path_to_string;
+
+        let traversal_cases = [
+            ("../../etc/passwd", "etc/passwd"),
+            ("../../../var/log/syslog", "var/log/syslog"),
+            ("a/../../../../root/flag.txt", "root/flag.txt"),
+        ];
+
+        for (input, expected) in traversal_cases {
+            let res = path_to_string(input).expect("path_to_string execution");
+            assert_eq!(
+                res.as_ref(),
+                expected,
+                "Traversal input {input:?} must be normalized to root-relative path {expected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_path_to_string_handles_absolute_and_drive_prefixes() {
+        use zip::unstable::path_to_string;
+
+        #[cfg(windows)]
+        let cases = [
+            ("/etc/shadow", "etc/shadow"),
+            ("C:\\Windows\\System32\\cmd.exe", "Windows/System32/cmd.exe"),
+            (r"\\server\share\secret.docx", "secret.docx"),
+        ];
+
+        #[cfg(not(windows))]
+        let cases = [
+            ("/etc/shadow", "etc/shadow"),
+            ("/usr/bin/env", "usr/bin/env"),
+            ("/var/log/syslog", "var/log/syslog"),
+        ];
+
+        for (input, expected) in cases {
+            let res = path_to_string(input).expect("path_to_string execution");
+            assert_eq!(
+                res.as_ref(),
+                expected,
+                "Input {input:?} failed to normalize cleanly to {expected:?}"
             );
         }
     }

@@ -45,7 +45,7 @@ pub enum ExtraField {
 /// Extra fields list
 #[derive(Debug, Clone, Default)]
 pub struct ExtraFields {
-    pub(crate) inner: Vec<ExtraField>,
+    pub(crate) inner: Box<[ExtraField]>,
 }
 
 impl ExtraFields {
@@ -64,7 +64,7 @@ impl ExtraFields {
             extra_fields.push(parsed_extra_field);
         }
         Ok(Self {
-            inner: extra_fields,
+            inner: extra_fields.into_boxed_slice(),
         })
     }
 
@@ -201,15 +201,14 @@ impl ExtraField {
             ExtraField::Zip64ExtendedInformation(zip64_extra) => {
                 zip64_extra.full_size(is_local_header)
             }
-            ExtraField::Ntfs(_ntfs) => {
+            ExtraField::Ntfs(ntfs) => {
                 // NTFS extra field
-                0
+                ntfs.full_size()
             }
             #[cfg(feature = "aes-crypto")]
             ExtraField::AeXEncryption(aes) => aes.full_size(),
-            ExtraField::ExtendedTimestamp(_extended_timestamp) => {
-                // nothing to do
-                0
+            ExtraField::ExtendedTimestamp(extended_timestamp) => {
+                extended_timestamp.full_size(is_local_header)
             }
             ExtraField::UnicodeComment(unicode_comment) => unicode_comment.full_size(),
             ExtraField::UnicodePath(unicode_path) => unicode_path.full_size(),
@@ -233,6 +232,9 @@ impl ExtraField {
             ExtraField::Custom(custom) => {
                 custom.write(writer, is_local_header)?;
             }
+            ExtraField::ExtendedTimestamp(timestamp) => {
+                timestamp.write(writer, is_local_header)?;
+            }
             ExtraField::UnicodeComment(unicode_comment) => {
                 let magic = UsedExtraField::UnicodeComment.as_u16();
                 writer.write_all(&magic.to_le_bytes())?;
@@ -246,8 +248,8 @@ impl ExtraField {
             ExtraField::DataStreamAlignment(data_stream_alignment) => {
                 data_stream_alignment.write(writer, is_local_header)?
             }
-            _ => {
-                // nothing to do
+            ExtraField::Ntfs(ntfs) => {
+                ntfs.write(writer)?;
             }
         }
         Ok(())
@@ -261,7 +263,7 @@ impl ZipFileData {
         let mut orig_name_crc = None;
         let mut orig_comment_crc = None;
 
-        for one_extra_field in &self.extra_fields.inner {
+        for one_extra_field in self.extra_fields.inner.as_ref() {
             match one_extra_field {
                 // Zip64 extended information extra field
                 ExtraField::Zip64ExtendedInformation(zip64_block) => {
@@ -301,7 +303,10 @@ impl ZipFileData {
                     if unicode.crc32 == crc
                         && let Ok(comment) = String::from_utf8(unicode.content.to_vec())
                     {
-                        self.file_comment = comment.into_boxed_str();
+                        let file_comment =
+                            core::mem::replace(&mut self.file_comment, comment.into_boxed_str());
+                        self.file_comment_raw
+                            .get_or_insert_with(|| file_comment.into_boxed_bytes());
                     }
                 }
                 #[allow(clippy::collapsible_match)]
@@ -312,6 +317,8 @@ impl ZipFileData {
                     // the File Name field in the header SHOULD be used instead.
                     let crc = *orig_name_crc.get_or_insert_with(|| crc32fast::hash(file_name_raw));
                     if unicode.crc32 == crc && std::str::from_utf8(&unicode.content).is_ok() {
+                        self.overridden_header_name
+                            .get_or_insert_with(|| file_name_raw.clone().into_boxed_slice());
                         *file_name_raw = unicode.content.to_vec();
                         self.flags |= ZipFlags::LanguageEncoding.as_u16();
                     }
@@ -367,11 +374,11 @@ mod tests {
         ntfs_extra_field[6] = 24;
         let mut options = FullFileOptions::default();
         options.name = Some(b"test.txt");
-        options.extended_options.extra_fields = vec![CustomExtraField {
-            central_only: false,
-            header_id: 0x000A,
-            data: Box::new(ntfs_extra_field),
-        }]
+        options.extended_options.extra_fields = vec![CustomExtraField::new(
+            false,
+            0x000A,
+            Box::new(ntfs_extra_field),
+        )]
         .into();
         // Compression is disabled on Miri for zlib-backed flate2 backends
         // (zlib-rs / zlib / zlib-ng / zlib-ng-compat) because when it's enabled,

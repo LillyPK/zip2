@@ -1,9 +1,15 @@
 name: "Pull request size labels"
 
-on: [pull_request_target]
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened]
 
 permissions:
   contents: read
+
+concurrency:
+  group: size-labels-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
 
 jobs:
   labeler:
@@ -12,24 +18,18 @@ jobs:
       contents: read
     runs-on: ${{ vars.LINUX_RUNNER_CI_PRELIMINARY || 'ubuntu-latest' }}
     steps:
-      - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@dc2769abcc0fcfbadfc1df54081c1608579ef6b2 # v2.22.2
+      - name: Harden the runner
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
-          egress-policy: audit
-
-      - name: Size Labeler
-        uses: codelytv/pr-size-labeler@19c335e7695ba922de938806dd129f0a9b992644
+          egress-policy: block
+          allowed-endpoints: >
+            api.github.com:443
+            github.com:443
+      - uses: useblacksmith/checkout@75c49b6ed30ce59336e9252425796cfcfac155f8 # 1.8.3
         with:
-          xs_label: 'size: tiny'
-          xs_max_size: '25'
-          s_label: 'size: small'
-          s_max_size: '150'
-          m_label: 'size: medium'
-          m_max_size: '500'
-          l_label: 'size: large'
-          l_max_size: '1000'
-          xl_label: 'size: huge'
-          files_to_ignore: |
-            'tests/data/*'
-            'tests/data/*'
-            'CHANGELOG.md'
+          persist-credentials: false
+          sparse-checkout: .github/size-buckets.yml
+          sparse-checkout-cone-mode: false
+      - uses: boschresearch/pr-size-labeler@6a93d42dd5199ee28d5f41edc359aa5218b4fa7e # v5.0.4
+        with:
+          bucketConfigFile: ".github/size-buckets.yml"

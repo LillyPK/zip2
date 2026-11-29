@@ -1,8 +1,9 @@
 //! Path manipulation utilities
 
 use std::{
+    borrow::Cow,
     collections::VecDeque,
-    ffi::{OsStr, OsString},
+    ffi::OsStr,
     fs,
     path::{Component, Path, PathBuf},
 };
@@ -56,30 +57,32 @@ fn split_drive_prefix(component: &str) -> [Option<Utf8WindowsComponent<'_>>; 2] 
 /// (e.g. `CON.txt`, `aux.json`, `nul.dat` map to console, null, or hardware ports).
 #[cfg(windows)]
 pub(crate) fn is_windows_reserved_device_name(name: &str) -> bool {
-    let stem = name
-        .split(['.', ':'])
-        .next()
-        .unwrap_or(name)
-        .trim_end_matches([' ', '.']);
+    let Some(stem) = name.split(['.', ':']).next() else {
+        return false;
+    };
+    if stem.len() < 3 {
+        return false;
+    }
+    let stem = stem.trim_end_matches([' ', '.']);
+    if stem.len() < 3 || stem.len() > 7 {
+        return false;
+    }
+    let stem = stem.to_ascii_uppercase();
 
-    if stem.eq_ignore_ascii_case("CON")
-        || stem.eq_ignore_ascii_case("PRN")
-        || stem.eq_ignore_ascii_case("AUX")
-        || stem.eq_ignore_ascii_case("NUL")
-        || stem.eq_ignore_ascii_case("CONIN$")
-        || stem.eq_ignore_ascii_case("CONOUT$")
-        || stem.eq_ignore_ascii_case("CLOCK$")
-    {
+    if matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" | "CLOCK$" | "CONFIG$"
+    ) {
         return true;
     }
 
-    if stem.len() >= 4 {
+    if stem.len() >= 4 && stem.is_char_boundary(3) {
         let (prefix, rest) = stem.split_at(3);
-        if prefix.eq_ignore_ascii_case("COM") || prefix.eq_ignore_ascii_case("LPT") {
+        if matches!(prefix, "COM" | "LPT") {
             let mut chars = rest.chars();
             if let Some(c) = chars.next()
                 && chars.next().is_none()
-                && ((b'1'..=b'9').contains(&(c as u8)) || matches!(c, '¹' | '²' | '³'))
+                && matches!(c, '1'..='9' | '¹' | '²' | '³' | '⁴'..='⁹')
             {
                 return true;
             }
@@ -361,17 +364,23 @@ const MAX_SYMLINK_HOPS: usize = 40;
 /// intermediate directories are created; the last component is left alone.
 ///
 /// Returns an error if resolution would leave `base`.
-pub(crate) fn resolve_enclosed(
+pub(crate) fn resolve_enclosed<'a>(
     base: &Path,
     start: &Path,
-    components: impl IntoIterator<Item = OsString>,
-    create_dirs: bool,
+    components: impl IntoIterator<Item = impl Into<Cow<'a, OsStr>>>,
+    mut create_dirs: bool,
+    follow_leaf_symlink: bool,
 ) -> ZipResult<PathBuf> {
     debug_assert!(start.starts_with(base));
 
     let mut current = start.to_path_buf();
-    let mut queue: VecDeque<OsString> = components.into_iter().collect();
+    let mut queue: VecDeque<Cow<'a, OsStr>> = components.into_iter().map(Into::into).collect();
     let mut hops = 0usize;
+    // When `follow_leaf_symlink` is false (destination output paths), still validate that any
+    // pre-existing leaf symlink stays enclosed inside `base`, but return the symlink's own
+    // path (without creating missing target directories) so extraction replaces the link rather
+    // than overwriting its target.
+    let mut pinned_leaf: Option<PathBuf> = None;
 
     // Set once a component does not exist (and is not created). A later entry may create it as a
     // symlink, which would change the meaning of any subsequent `..` to the unknown
@@ -408,7 +417,7 @@ pub(crate) fn resolve_enclosed(
             ));
         }
 
-        current.push(&component);
+        current.push(&*component);
         // Pushing a prefixed component replaces `current` on Windows; check before creating dirs.
         if !current.starts_with(base) {
             return Err(invalid!(
@@ -422,7 +431,7 @@ pub(crate) fn resolve_enclosed(
             // symlink whose target does not exist (yet) to be accepted.
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 if create_dirs && !queue.is_empty() {
-                    make_writable_dir_all(&current)?;
+                    make_writable_dir_all(&current, Some(base))?;
                 } else {
                     missing = true;
                 }
@@ -433,6 +442,11 @@ pub(crate) fn resolve_enclosed(
 
         if !meta.is_symlink() {
             continue;
+        }
+
+        if !follow_leaf_symlink && queue.is_empty() && pinned_leaf.is_none() {
+            pinned_leaf = Some(current.clone());
+            create_dirs = false;
         }
 
         hops += 1;
@@ -463,8 +477,8 @@ pub(crate) fn resolve_enclosed(
                     return Err(invalid!("Invalid symlink target path"));
                 }
                 Component::CurDir => (),
-                Component::ParentDir => queue.push_front(OsString::from("..")),
-                Component::Normal(s) => queue.push_front(s.to_os_string()),
+                Component::ParentDir => queue.push_front(Cow::Borrowed(OsStr::new(".."))),
+                Component::Normal(s) => queue.push_front(Cow::Owned(s.to_os_string())),
             }
         }
     }
@@ -474,7 +488,7 @@ pub(crate) fn resolve_enclosed(
             "Path escapes the destination directory and not allowed outside"
         ));
     }
-    Ok(current)
+    Ok(pinned_leaf.unwrap_or(current))
 }
 
 #[cfg(test)]
@@ -829,7 +843,7 @@ mod tests {
         for name in [
             "CON", "con", "Con", "PRN", "prn", "AUX", "aux", "NUL", "nul", "CONIN$", "conin$",
             "CONOUT$", "conout$", "CLOCK$", "clock$", "COM1", "com1", "COM9", "com9", "LPT1",
-            "lpt1", "LPT9", "lpt9", "COM¹", "COM²", "COM³", "LPT¹", "LPT²", "LPT³",
+            "lpt1", "LPT9", "lpt9", "COM¹", "COM²", "COM³", "LPT¹", "LPT²", "LPT³", "Lpt⁴", "COM⁹",
         ] {
             assert!(
                 is_windows_reserved_device_name(name),

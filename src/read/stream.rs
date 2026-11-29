@@ -3,8 +3,8 @@
 use crate::ZipReadOptions;
 use crate::extra_fields::ExtraFields;
 use crate::format::blocks::{
-    FixedSizeBlock, Pod, Zip32CentralDirectoryEnd, Zip64CDEBlock, Zip64CDELocatorBlock,
-    ZipCentralEntryBlock, ZipLocalEntryBlock,
+    FixedSizeBlock, Pod, Zip32CDEBlock, Zip32CentralDirectoryEnd, Zip64CDEBlock,
+    Zip64CDELocatorBlock, ZipCentralEntryBlock, ZipLocalEntryBlock,
 };
 use crate::format::magic::Magic;
 use crate::read::extract::{MAX_SYMLINK_TARGET_LEN, make_symlink_as_file};
@@ -20,7 +20,7 @@ use crate::read::stream::ReadFromStreamResult::{
 };
 use indexmap::IndexMap;
 use std::borrow::Cow;
-use std::io::{self, Read};
+use std::io::{self, Cursor, Read};
 use std::path::{Path, PathBuf};
 
 /// Stream decoder for zip.
@@ -44,8 +44,9 @@ impl<R> ZipStreamReader<R> {
     /// and Central Directory File Headers (CDFH).
     ///
     /// When enabled, any discrepancy (such as Zip Cloaking / Dual-Header Smuggling attacks
-    /// where an attacker provides different names or hidden files across headers) will cause
-    /// the extraction to abort with [`ZipError::InvalidArchive`].
+    /// where an attacker provides different names or hidden files across headers, or an extra
+    /// end-of-central-directory record that selects a different directory) will cause the
+    /// extraction to abort with [`ZipError::InvalidArchive`].
     ///
     /// The headers can only be compared once the central directory, at the end of the stream,
     /// has been read. [`ZipStreamReader::extract`] therefore extracts into a temporary directory
@@ -141,6 +142,168 @@ fn validate_stream_footer<R: Read>(
         return Err(invalid!("Inconsistent end of central directory record"));
     }
     Ok(())
+}
+
+fn contains_unlisted_local_header_or_extra_eocd<R: Read>(
+    reader: &mut R,
+    scanned_start: u64,
+    central_start: u64,
+    central_size: u64,
+    entry_count: usize,
+) -> ZipResult<bool> {
+    const LOCAL_FILE_HEADER_SIGNATURE: [u8; 4] = Magic::LOCAL_FILE_HEADER_SIGNATURE.to_le_bytes();
+    const EOCD_SIGNATURE: [u8; 4] = Magic::CENTRAL_DIRECTORY_END_SIGNATURE.to_le_bytes();
+    const FIXED_HEADER_LEN: usize = 4 + core::mem::size_of::<ZipLocalEntryBlock>();
+    const EOCD_FIXED_LEN: usize = 4 + core::mem::size_of::<Zip32CDEBlock>();
+    const READ_BUFFER_LEN: usize = 8192;
+
+    let mut buffer = Vec::with_capacity(READ_BUFFER_LEN);
+    let mut buffer_start = scanned_start;
+    let mut search_from = 0;
+    let mut eof = false;
+
+    loop {
+        let search = &buffer[search_from..];
+        let local_candidate = search
+            .windows(LOCAL_FILE_HEADER_SIGNATURE.len())
+            .position(|window| window == LOCAL_FILE_HEADER_SIGNATURE)
+            .map(|offset| offset + search_from);
+        let eocd_candidate = search
+            .windows(EOCD_SIGNATURE.len())
+            .position(|window| window == EOCD_SIGNATURE)
+            .map(|offset| offset + search_from);
+
+        if let Some(offset) =
+            local_candidate.filter(|&local| eocd_candidate.is_none_or(|eocd| local <= eocd))
+        {
+            let fixed_end = offset + FIXED_HEADER_LEN;
+            while buffer.len() < fixed_end && !eof {
+                let mut chunk = [0; READ_BUFFER_LEN];
+                let read = reader.read(&mut chunk)?;
+                if read == 0 {
+                    eof = true;
+                } else {
+                    buffer.extend_from_slice(&chunk[..read]);
+                }
+            }
+            if buffer.len() < fixed_end {
+                search_from = offset + 1;
+                continue;
+            }
+
+            let block =
+                match ZipLocalEntryBlock::parse(&mut Cursor::new(&buffer[offset..fixed_end])) {
+                    Ok(block) => block,
+                    Err(_) => {
+                        search_from = offset + 1;
+                        continue;
+                    }
+                };
+            let header_end = fixed_end
+                + usize::from(block.file_name_length)
+                + usize::from(block.extra_field_length);
+            while buffer.len() < header_end && !eof {
+                let mut chunk = [0; READ_BUFFER_LEN];
+                let read = reader.read(&mut chunk)?;
+                if read == 0 {
+                    eof = true;
+                } else {
+                    buffer.extend_from_slice(&chunk[..read]);
+                }
+            }
+            if buffer.len() < header_end {
+                search_from = offset + 1;
+                continue;
+            }
+
+            return Ok(true);
+        }
+
+        if let Some(offset) = eocd_candidate {
+            let fixed_end = offset + EOCD_FIXED_LEN;
+            while buffer.len() < fixed_end && !eof {
+                let mut chunk = [0; READ_BUFFER_LEN];
+                let read = reader.read(&mut chunk)?;
+                if read == 0 {
+                    eof = true;
+                } else {
+                    buffer.extend_from_slice(&chunk[..read]);
+                }
+            }
+            if buffer.len() < fixed_end {
+                search_from = offset + 1;
+                continue;
+            }
+
+            let record = match Zip32CDEBlock::parse(&mut Cursor::new(&buffer[offset..fixed_end])) {
+                Ok(record) => record,
+                Err(_) => {
+                    search_from = offset + 1;
+                    continue;
+                }
+            };
+            let comment_end = fixed_end + usize::from(record.zip_file_comment_length);
+            while buffer.len() < comment_end && !eof {
+                let mut chunk = [0; READ_BUFFER_LEN];
+                let read = reader.read(&mut chunk)?;
+                if read == 0 {
+                    eof = true;
+                } else {
+                    buffer.extend_from_slice(&chunk[..read]);
+                }
+            }
+            if buffer.len() < comment_end {
+                search_from = offset + 1;
+                continue;
+            }
+
+            let candidate_offset = buffer_start + offset as u64;
+            let is_zip64 = record.number_of_files_on_this_disk == u16::MAX
+                || record.number_of_files == u16::MAX
+                || record.central_directory_size == u32::MAX
+                || record.central_directory_offset == u32::MAX;
+            let fields_are_plausible = record.disk_number == 0
+                && record.disk_with_central_directory == 0
+                && record.number_of_files_on_this_disk == record.number_of_files
+                && (is_zip64
+                    || (u64::from(record.number_of_files)
+                        <= u64::from(record.central_directory_size) / 46
+                        && u64::from(record.central_directory_offset)
+                            .checked_add(u64::from(record.central_directory_size))
+                            .is_some_and(|end| end <= candidate_offset)));
+            let candidate_central_start =
+                candidate_offset.checked_sub(u64::from(record.central_directory_size));
+            let archive_offset_is_valid = candidate_central_start
+                .is_some_and(|start| start >= u64::from(record.central_directory_offset));
+            let same_central_directory = candidate_central_start == Some(central_start)
+                && u64::from(record.central_directory_size) == central_size
+                && usize::from(record.number_of_files) == entry_count;
+            if fields_are_plausible
+                && (is_zip64 || (archive_offset_is_valid && !same_central_directory))
+            {
+                return Ok(true);
+            }
+            search_from = offset + 1;
+            continue;
+        }
+
+        if eof {
+            return Ok(false);
+        }
+        if buffer.len() > LOCAL_FILE_HEADER_SIGNATURE.len() - 1 {
+            let retain_from = buffer.len() - (LOCAL_FILE_HEADER_SIGNATURE.len() - 1);
+            buffer.drain(..retain_from);
+            buffer_start += retain_from as u64;
+            search_from = 0;
+        }
+        let mut chunk = [0; READ_BUFFER_LEN];
+        let read = reader.read(&mut chunk)?;
+        if read == 0 {
+            eof = true;
+        } else {
+            buffer.extend_from_slice(&chunk[..read]);
+        }
+    }
 }
 
 impl<R: Read> ZipStreamReader<R> {
@@ -314,6 +477,18 @@ impl<R: Read> ZipStreamReader<R> {
                 central_size,
                 footer_offset,
             )?;
+            let scan_start = reader.count;
+            if contains_unlisted_local_header_or_extra_eocd(
+                &mut reader,
+                scan_start,
+                central_start,
+                central_size,
+                central_entries.len(),
+            )? {
+                return Err(invalid!(
+                    "header inconsistency detected: extra local file header or ambiguous end of central directory"
+                ));
+            }
         }
 
         Ok(())
@@ -334,17 +509,14 @@ impl<R: Read> ZipStreamReader<R> {
         struct Extractor {
             outpath: PathBuf,
             resolved_paths: IndexMap<Box<[u8]>, PathBuf>,
-            file_permissions: std::collections::BTreeMap<PathBuf, u32>,
+            file_permissions: std::collections::BTreeMap<PathBuf, (PathBuf, u32)>,
+            buf: Vec<u8>,
         }
         impl ZipStreamVisitor for Extractor {
             fn visit_file<R: Read>(&mut self, file: &mut ZipFile<'_, R>) -> ZipResult<()> {
                 let extract_options = crate::read::extract::ExtractOptions::default();
-                let mut outpath = self.outpath.clone();
-                file.safe_prepare_path(
-                    &self.outpath,
-                    &mut outpath,
-                    None::<&(_, fn(&Path) -> bool)>,
-                )?;
+                let outpath =
+                    file.safe_prepare_path(&self.outpath, None::<&(_, fn(&Path) -> bool)>)?;
                 self.resolved_paths
                     .insert(file.name_raw().into(), outpath.clone());
 
@@ -370,10 +542,20 @@ impl<R: Read> ZipStreamReader<R> {
                     file.read_to_end(&mut target)?;
                     match extract_options.symlink_action {
                         SymlinkExtractAction::ExtractAsFile => {
-                            make_symlink_as_file(&outpath, &target, file.unix_mode())?;
+                            make_symlink_as_file(
+                                &outpath,
+                                &target,
+                                file.unix_mode(),
+                                Some(&self.outpath),
+                            )?;
                         }
                         SymlinkExtractAction::ExtractAsFileUtf8 => {
-                            make_symlink_as_file_utf8(&outpath, &target, file.unix_mode())?;
+                            make_symlink_as_file_utf8(
+                                &outpath,
+                                &target,
+                                file.unix_mode(),
+                                Some(&self.outpath),
+                            )?;
                         }
                         _ => {
                             make_symlink(
@@ -388,11 +570,27 @@ impl<R: Read> ZipStreamReader<R> {
                     return Ok(());
                 }
                 if file.is_dir() {
-                    fs::create_dir_all(&outpath)?;
+                    crate::read::extract::make_writable_dir_all(&outpath, Some(&self.outpath))?;
                 } else {
-                    let mut outfile =
-                        crate::read::extract::create_outfile(&outpath, file.unix_mode())?;
-                    io::copy(file, &mut outfile)?;
+                    // Keep initial creation owner-only (`0o600`) when Unix permissions exist
+                    // so unauthenticated bytes are not exposed to other users prior to the
+                    // final permission pass / rollback.
+                    let writable_mode = file.unix_mode().map(|_| 0o600);
+                    let mut outfile = crate::read::extract::create_outfile(
+                        &outpath,
+                        writable_mode,
+                        Some(&self.outpath),
+                    )?;
+                    if let Err(e) =
+                        crate::read::extract::copy_into(file, &mut outfile, &mut self.buf)
+                    {
+                        crate::read::extract::cleanup_partial_outfile_beneath(
+                            &self.outpath,
+                            &outpath,
+                            outfile,
+                        );
+                        return Err(e.into());
+                    }
                 }
 
                 Ok(())
@@ -403,11 +601,13 @@ impl<R: Read> ZipStreamReader<R> {
                 // names only select entries this pass already wrote: a name that wasn't
                 // written gets no mode, and the mode goes to the path `visit_file` checked,
                 // never to a path rebuilt from the central directory.
-                if let (Some(outpath), Some(mode)) = (
-                    self.resolved_paths.get(metadata.name_raw()),
-                    metadata.unix_mode(),
-                ) {
-                    self.file_permissions.insert(outpath.clone(), mode);
+                if let Some(outpath) = self.resolved_paths.get(metadata.name_raw()) {
+                    let key = crate::read::extract::normalized_path_key(outpath);
+                    if let Some(mode) = metadata.unix_mode() {
+                        self.file_permissions.insert(key, (outpath.clone(), mode));
+                    } else {
+                        self.file_permissions.remove(&key);
+                    }
                 }
                 Ok(())
             }
@@ -437,21 +637,22 @@ impl<R: Read> ZipStreamReader<R> {
                     .strip_prefix(&written_to)
                     .map_err(|_| invalid!("Entry was not extracted to the staging directory"))?;
                 let from = staging.join(relative);
-                let components = relative.iter().map(|c| c.to_os_string());
-                let outpath = crate::path::resolve_enclosed(dest, dest, components, true)?;
+                let outpath =
+                    crate::path::resolve_enclosed(dest, dest, relative.iter(), false, false)?;
                 if outpath.starts_with(&*staging) {
                     return Err(invalid!("Entry would be written to the staging directory"));
                 }
                 if fs::symlink_metadata(&from)?.is_dir() {
-                    fs::create_dir_all(&outpath)?;
-                } else if let Err(e) = fs::rename(&from, &outpath) {
-                    if e.kind() != io::ErrorKind::CrossesDevices {
-                        return Err(e.into());
-                    }
-                    fs::copy(&from, &outpath)?;
+                    crate::read::extract::make_writable_dir_all(&outpath, Some(dest))?;
+                } else {
+                    crate::read::extract::move_staged_file_beneath(dest, staging, &from, &outpath)?;
                 }
-                if let Some(mode) = extractor.file_permissions.remove(&*staged) {
-                    extractor.file_permissions.insert(outpath.clone(), mode);
+                let old_key = crate::read::extract::normalized_path_key(staged);
+                if let Some((_, mode)) = extractor.file_permissions.remove(&old_key) {
+                    let new_key = crate::read::extract::normalized_path_key(&outpath);
+                    extractor
+                        .file_permissions
+                        .insert(new_key, (outpath.clone(), mode));
                 }
                 *staged = outpath;
             }
@@ -459,6 +660,8 @@ impl<R: Read> ZipStreamReader<R> {
         }
 
         use std::fs;
+        #[allow(clippy::disallowed_methods)]
+        // Creates the caller-chosen extraction root itself before canonicalizing it; no untrusted archive path is involved.
         fs::create_dir_all(&directory)?;
         let directory = directory.as_ref().canonicalize()?;
 
@@ -474,6 +677,7 @@ impl<R: Read> ZipStreamReader<R> {
             outpath: staging.clone().unwrap_or_else(|| directory.clone()),
             resolved_paths: IndexMap::new(),
             file_permissions: Default::default(),
+            buf: vec![0u8; crate::read::extract::EXTRACT_BUFFER_SIZE],
         };
         let visited = self.visit(&mut extractor);
         if let Some(mut staging) = staging {
@@ -488,11 +692,12 @@ impl<R: Read> ZipStreamReader<R> {
                     let output = crate::path::resolve_enclosed(
                         &directory,
                         &directory,
-                        relative.iter().map(|component| component.to_os_string()),
+                        relative.iter(),
+                        false,
                         false,
                     )?;
                     if !staged_paths.insert(staged)
-                        || !output_paths.insert(output)
+                        || !output_paths.insert(crate::read::extract::normalized_path_key(&output))
                         || staged_file_identity(staged)?
                             .is_some_and(|identity| !staged_files.insert(identity))
                     {
@@ -511,23 +716,19 @@ impl<R: Read> ZipStreamReader<R> {
         // As `ZipArchive::extract`: children before parents, so a read-only directory does not
         // block setting its contents. Never through a symlink: `set_permissions` follows them.
         // Off Unix, only the read-only flag applies.
-        for (path, mode) in extractor.file_permissions.into_iter().rev() {
+        for (_key, (path, mode)) in extractor.file_permissions.into_iter().rev() {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
                 crate::read::extract::set_permissions_no_follow_symlink(
                     &path,
                     std::fs::Permissions::from_mode(mode),
+                    Some(&directory),
                 )?;
             }
             #[cfg(not(unix))]
             if mode & 0o222 == 0 {
-                let metadata = fs::symlink_metadata(&path)?;
-                if !metadata.is_symlink() {
-                    let mut permissions = metadata.permissions();
-                    permissions.set_readonly(true);
-                    fs::set_permissions(&path, permissions)?;
-                }
+                crate::read::extract::set_readonly_beneath(&directory, &path)?;
             }
         }
         Ok(())
@@ -542,7 +743,7 @@ fn staged_file_identity(
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        let metadata = std::fs::metadata(path)?;
+        let metadata = std::fs::symlink_metadata(path)?;
         Ok(Some((metadata.dev(), metadata.ino())))
     }
     #[cfg(windows)]
@@ -551,19 +752,19 @@ fn staged_file_identity(
         use std::io;
         use std::os::windows::fs::OpenOptionsExt;
         use std::os::windows::io::AsRawHandle;
-        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
         use windows_sys::Win32::Storage::FileSystem::{
-            BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+            BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+            GetFileInformationByHandle,
         };
 
         let file = OpenOptions::new()
             .access_mode(0) // 0 means no read/write data access needed, just metadata
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
             .open(path)?;
         let handle = file.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE;
         // Safety: We provide a valid file handle and a mutable pointer to a zeroed struct.
         unsafe {
-            let mut info: BY_HANDLE_FILE_INFORMATION = std::mem::zeroed();
+            let mut info: BY_HANDLE_FILE_INFORMATION = core::mem::zeroed();
             let result = GetFileInformationByHandle(handle, &mut info);
 
             if result == 0 {
@@ -642,7 +843,7 @@ fn create_private_staging_dir_windows(path: &Path) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     let attributes = SECURITY_ATTRIBUTES {
-        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        nLength: core::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
         lpSecurityDescriptor: descriptor,
         bInheritHandle: 0,
     };
@@ -801,12 +1002,53 @@ fn read_zipfile_from_stream_with_options_internal<'a, R: Read>(
 #[cfg(test)]
 mod tests {
     use crate::ZipWriter;
+    use crate::format::magic::Magic;
     use crate::read::ZipFile;
     use crate::read::ZipFileEntry;
     use crate::read::stream::{ZipStreamReader, ZipStreamVisitor};
     use crate::result::ZipResult;
     use std::collections::BTreeSet;
     use std::io::{Cursor, Read};
+
+    #[test]
+    fn unlisted_local_header_with_malformed_extra_field_is_detected() {
+        let mut bytes = Magic::LOCAL_FILE_HEADER_SIGNATURE.to_le_bytes().to_vec();
+        let mut fixed_header = [0; 26];
+        fixed_header[22..24].copy_from_slice(&1u16.to_le_bytes());
+        fixed_header[24..26].copy_from_slice(&4u16.to_le_bytes());
+        bytes.extend_from_slice(&fixed_header);
+        bytes.extend_from_slice(b"x");
+        bytes.extend_from_slice(&[1, 0, 5, 0]);
+
+        assert!(
+            super::contains_unlisted_local_header_or_extra_eocd(
+                &mut Cursor::new(bytes.clone()),
+                0,
+                0,
+                0,
+                0,
+            )
+            .unwrap()
+        );
+    }
+
+    #[test]
+    fn extra_eocd_with_different_central_directory_is_detected() {
+        let mut bytes = vec![0];
+        bytes.extend_from_slice(&Magic::CENTRAL_DIRECTORY_END_SIGNATURE.to_le_bytes());
+        bytes.extend_from_slice(&[0; 18]);
+
+        assert!(
+            super::contains_unlisted_local_header_or_extra_eocd(
+                &mut Cursor::new(bytes),
+                0,
+                0,
+                0,
+                0,
+            )
+            .unwrap()
+        );
+    }
 
     #[cfg(all(unix, not(miri)))]
     #[test]
@@ -892,7 +1134,7 @@ mod tests {
                 GetAclInformation(
                     dacl,
                     (&mut info as *mut ACL_SIZE_INFORMATION).cast(),
-                    std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
+                    core::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
                     AclSizeInformation,
                 )
             },
@@ -1069,6 +1311,22 @@ mod tests {
         reader.extract(&dest)?;
         assert!(dest.path().join("mimetype").exists());
         Ok(())
+    }
+
+    #[cfg(all(any(unix, windows), not(miri)))]
+    #[test]
+    fn staged_file_identity_handles_dangling_symlink() {
+        let dir = tempfile::TempDir::with_prefix("staged_dangling").unwrap();
+        let link = dir.path().join("dangling");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("missing_target", &link).unwrap();
+        #[cfg(windows)]
+        if std::os::windows::fs::symlink_file("missing_target", &link).is_err() {
+            return;
+        }
+        let id = crate::read::stream::staged_file_identity(&link)
+            .expect("dangling symlink must not fail with ENOENT");
+        assert!(id.is_some());
     }
 
     #[test]

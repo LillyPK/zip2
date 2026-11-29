@@ -230,6 +230,12 @@ fn output_code(
     let last_dst_pos = dst.len();
     let start = ct.last_dst_pos;
     let len = ct.len as usize;
+    if start >= dst.len() || start.checked_add(len).is_none_or(|end| end > dst.len()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "corrupted shrink dictionary back-reference offset",
+        ));
+    }
     let first = dst[start];
     dst.extend_from_within(start..start + len);
     dst.push(codetab[code as usize].ext_byte);
@@ -399,7 +405,7 @@ fn hwunshrink(src: &[u8], uncompressed_size: usize, dst: &mut Vec<u8>) -> io::Re
 #[derive(Debug)]
 pub struct ShrinkDecoder<R> {
     compressed_reader: R,
-    state: Option<ShrinkState<io::Cursor<Vec<u8>>>>,
+    state: Option<ShrinkState<io::Cursor<Box<[u8]>>>>,
     uncompressed_size: u64,
     stream: Vec<u8>,
     read_pos: usize,
@@ -438,7 +444,7 @@ impl<R: Read> Read for ShrinkDecoder<R> {
                 let mut compressed_bytes = Vec::new();
                 self.compressed_reader.read_to_end(&mut compressed_bytes)?;
                 self.state.insert(ShrinkState::new(
-                    io::Cursor::new(compressed_bytes),
+                    io::Cursor::new(compressed_bytes.into_boxed_slice()),
                     uncompressed_size,
                 ))
             }
